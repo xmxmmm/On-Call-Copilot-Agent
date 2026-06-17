@@ -1,4 +1,4 @@
-# SuperBizAgent
+# On-Call  Copilot Agent
 
 > 基于 SpringAIAlibaba  Agent 的智能问答与运维系统
 
@@ -40,7 +40,7 @@
 ## 📦 核心模块
 
 ```
-SuperBizAgent/
+On-Call  Copilot Agent/
 ├── src/main/java/org/example/
 │   ├── Main.java                         # 启动类
 │   ├── controller/                       # 接口控制器
@@ -162,7 +162,7 @@ server:
 # RAG 配置
 rag:
   top-k: 20                              # 向量召回数量
-  model: "qwen3.5-plus"                  # LLM 模型
+  model: "qwen3.5-max"                  # LLM 模型
   rerank:
     enabled: true                        # 启用语义重排序
     model: gte-rerank                    # Rerank 模型
