@@ -40,8 +40,6 @@ public class AiOpsService {
     @Autowired(required = false)  // Mock 模式下才注册
     private QueryLogsTools queryLogsTools;
 
-    @Autowired
-    private SkillLoaderService skillLoaderService;
 
     /**
      * 执行 AI Ops 告警分析流程
@@ -147,12 +145,7 @@ public class AiOpsService {
      * 如果 Skill 未加载成功，则回退到硬编码的默认提示词。
      */
     private String buildPlannerPrompt() {
-        // 尝试加载 aiops-alert Skill 内容
-        String skillContent = skillLoaderService.getSkillContent("aiops-alert");
-        if (skillContent != null && !skillContent.isEmpty()) {
-            logger.info("✅ Planner Agent 使用 Skill 'aiops-alert' 作为系统提示词");
-            return skillContent + "\n\n" + buildPlannerPromptFallback();
-        }
+
 
         // 回退到默认提示词
         logger.warn("⚠️ Skill 'aiops-alert' 未加载，使用默认 Planner 提示词");
