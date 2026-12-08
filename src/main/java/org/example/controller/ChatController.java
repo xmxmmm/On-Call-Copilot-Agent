@@ -8,17 +8,18 @@ import com.alibaba.cloud.ai.graph.OverAllState;
 import com.alibaba.cloud.ai.graph.agent.ReactAgent;
 import com.alibaba.cloud.ai.graph.streaming.OutputType;
 import com.alibaba.cloud.ai.graph.streaming.StreamingOutput;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import lombok.Getter;
 import lombok.Setter;
+import org.example.memory.ConversationMemory;
+import org.example.memory.MemoryIdentity;
 import org.example.service.AiOpsService;
 import org.example.service.ChatService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.tool.ToolCallback;
-import org.springframework.ai.tool.ToolCallbackProvider;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
@@ -26,12 +27,9 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 import reactor.core.publisher.Flux;
 
 import java.io.IOException;
-import java.util.*;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.Optional;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * 统一 API 控制器
@@ -50,32 +48,23 @@ public class ChatController {
     private ChatService chatService;
 
     @Autowired
-    private ToolCallbackProvider tools;
+    private ConversationMemory memory;
+
+    @Autowired
+    private MemoryIdentity identity;
 
     private final ExecutorService executor = Executors.newCachedThreadPool();
-
-    // 存储会话信息（本地缓存）
-    private final Map<String, SessionInfo> sessions = new ConcurrentHashMap<>();
-
-    private static final int MAX_WINDOW_SIZE = 10;
-    private static final int COMPRESS_COUNT = 4;
-    private static final long SESSION_TTL_HOURS = 24;
-    private static final String REDIS_KEY_PREFIX = "session:";
-
-    @Autowired
-    private StringRedisTemplate redisTemplate;
-
-    @Autowired
-    private ObjectMapper objectMapper;
 
     /**
      * 普通对话接口（支持工具调用）
      * 与 /chat_react 逻辑一致，但直接返回完整结果而非流式输出
      */
     @PostMapping("/chat")
-    public ResponseEntity<ApiResponse<ChatResponse>> chat(@RequestBody ChatRequest request) {
+    public ResponseEntity<ApiResponse<ChatResponse>> chat(@RequestBody ChatRequest request,
+                                                          HttpServletRequest httpRequest,
+                                                          HttpServletResponse httpResponse) {
         try {
-            logger.info("收到对话请求 - SessionId: {}, Question: {}", request.getId(), request.getQuestion());
+            logger.info("收到对话请求 - SessionId: {}", request.getId());
 
             // 参数校验
             if (request.getQuestion() == null || request.getQuestion().trim().isEmpty()) {
@@ -83,12 +72,8 @@ public class ChatController {
                 return ResponseEntity.ok(ApiResponse.success(ChatResponse.error("问题内容不能为空")));
             }
 
-            // 获取或创建会话
-            SessionInfo session = getOrCreateSession(request.getId());
-            
-            // 获取历史消息
-            List<Map<String, String>> history = session.getHistory();
-            logger.info("会话历史消息对数: {}", history.size() / 2);
+            String owner = identity.resolve(httpRequest, httpResponse);
+            var context = memory.open(owner, request.getId(), request.getQuestion());
 
             // 创建 DashScope API 和 ChatModel
             DashScopeApi dashScopeApi = chatService.createDashScopeApi();
@@ -100,7 +85,7 @@ public class ChatController {
             logger.info("开始 ReactAgent 对话（支持自动工具调用）");
             
             // 构建系统提示词（包含摘要 + 历史消息）
-            String systemPrompt = chatService.buildSystemPrompt(session.getSummary(), history);
+            String systemPrompt = chatService.buildSystemPrompt(context.summary(), context.history(), context.recalled());
 
             // 创建 ReactAgent
             ReactAgent agent = chatService.createReactAgent(chatModel, systemPrompt);
@@ -108,11 +93,8 @@ public class ChatController {
             // 执行对话
             String fullAnswer = chatService.executeChat(agent, request.getQuestion());
             
-            // 更新会话历史
-            session.addMessage(request.getQuestion(), fullAnswer);
-            logger.info("已更新会话历史 - SessionId: {}, 当前消息对数: {}", 
-                request.getId(), session.getMessagePairCount());
-            
+            memory.remember(context, request.getQuestion(), fullAnswer);
+
             return ResponseEntity.ok(ApiResponse.success(ChatResponse.success(fullAnswer)));
 
         } catch (Exception e) {
@@ -125,30 +107,33 @@ public class ChatController {
      * 清空会话历史
      */
     @PostMapping("/chat/clear")
-    public ResponseEntity<ApiResponse<String>> clearChatHistory(@RequestBody ClearRequest request) {
+    public ResponseEntity<ApiResponse<String>> clearChatHistory(@RequestBody ClearRequest request,
+                                                                 HttpServletRequest httpRequest,
+                                                                 HttpServletResponse httpResponse) {
+        if (request.getId() == null || request.getId().isBlank()) {
+            return ResponseEntity.ok(ApiResponse.error("会话ID不能为空"));
+        }
         try {
-            logger.info("收到清空会话历史请求 - SessionId: {}", request.getId());
-
-            if (request.getId() == null || request.getId().isEmpty()) {
-                return ResponseEntity.ok(ApiResponse.error("会话ID不能为空"));
-            }
-
-            SessionInfo session = sessions.get(request.getId());
-            if (session != null) {
-                session.clearHistory();
-                try {
-                    redisTemplate.delete(REDIS_KEY_PREFIX + request.getId());
-                } catch (Exception e) {
-                    logger.warn("清除 Redis 会话失败: {}", e.getMessage());
-                }
+            String owner = identity.resolve(httpRequest, httpResponse);
+            if (memory.clearSession(owner, request.getId())) {
                 return ResponseEntity.ok(ApiResponse.success("会话历史已清空"));
-            } else {
-                return ResponseEntity.ok(ApiResponse.error("会话不存在"));
             }
+            return ResponseEntity.ok(ApiResponse.error("会话不存在"));
+        } catch (RuntimeException exception) {
+            logger.warn("清空会话历史失败：{}", exception.getClass().getSimpleName());
+            return ResponseEntity.ok(ApiResponse.error("暂时无法清空会话"));
+        }
+    }
 
-        } catch (Exception e) {
-            logger.error("清空会话历史失败", e);
-            return ResponseEntity.ok(ApiResponse.error(e.getMessage()));
+    @DeleteMapping("/chat/memory")
+    public ResponseEntity<ApiResponse<String>> forgetMemory(HttpServletRequest request,
+                                                             HttpServletResponse response) {
+        try {
+            memory.forget(identity.resolve(request, response));
+            return ResponseEntity.accepted().body(ApiResponse.success("已停止召回长期记忆，后台将删除记录"));
+        } catch (RuntimeException exception) {
+            logger.warn("删除长期记忆失败：{}", exception.getClass().getSimpleName());
+            return ResponseEntity.status(503).body(ApiResponse.error("暂时无法完成长期记忆删除，请稍后重试"));
         }
     }
 
@@ -157,7 +142,8 @@ public class ChatController {
      * 支持 session 管理，保留对话历史
      */
     @PostMapping(value = "/chat_stream", produces = "text/event-stream;charset=UTF-8")
-    public SseEmitter chatStream(@RequestBody ChatRequest request) {
+    public SseEmitter chatStream(@RequestBody ChatRequest request, HttpServletRequest httpRequest,
+                                 HttpServletResponse httpResponse) {
         SseEmitter emitter = new SseEmitter(300000L); // 5分钟超时
 
         // 参数校验
@@ -172,16 +158,11 @@ public class ChatController {
             return emitter;
         }
 
+        String owner = identity.resolve(httpRequest, httpResponse);
         executor.execute(() -> {
             try {
-                logger.info("收到 ReactAgent 对话请求 - SessionId: {}, Question: {}", request.getId(), request.getQuestion());
-
-                // 获取或创建会话
-                SessionInfo session = getOrCreateSession(request.getId());
-                
-                // 获取历史消息
-                List<Map<String, String>> history = session.getHistory();
-                logger.info("ReactAgent 会话历史消息对数: {}", history.size() / 2);
+                logger.info("收到 ReactAgent 对话请求 - SessionId: {}", request.getId());
+                var context = memory.open(owner, request.getId(), request.getQuestion());
 
                 // 创建 DashScope API 和 ChatModel
                 DashScopeApi dashScopeApi = chatService.createDashScopeApi();
@@ -193,7 +174,7 @@ public class ChatController {
                 logger.info("开始 ReactAgent 流式对话（支持自动工具调用）");
                 
                 // 构建系统提示词（包含摘要 + 历史消息）
-                String systemPrompt = chatService.buildSystemPrompt(session.getSummary(), history);
+                String systemPrompt = chatService.buildSystemPrompt(context.summary(), context.history(), context.recalled());
                 
                 // 创建 ReactAgent
                 ReactAgent agent = chatService.createReactAgent(chatModel, systemPrompt);
@@ -223,7 +204,6 @@ public class ChatController {
                                                 .name("message")
                                                 .data(SseMessage.content(chunk), MediaType.APPLICATION_JSON));
                                         
-                                        logger.info("发送流式内容: {}", chunk);
                                     }
                                 } else if (type == OutputType.AGENT_MODEL_FINISHED) {
                                     // 模型推理完成
@@ -260,11 +240,8 @@ public class ChatController {
                             logger.info("ReactAgent 流式对话完成 - SessionId: {}, 答案长度: {}", 
                                 request.getId(), fullAnswer.length());
                             
-                            // 更新会话历史
-                            session.addMessage(request.getQuestion(), fullAnswer);
-                            logger.info("已更新会话历史 - SessionId: {}, 当前消息对数: {}", 
-                                request.getId(), session.getMessagePairCount());
-                            
+                            memory.remember(context, request.getQuestion(), fullAnswer);
+
                             // 发送完成标记
                             emitter.send(SseEmitter.event()
                                     .name("message")
@@ -316,7 +293,7 @@ public class ChatController {
                                 .build())
                         .build();
 
-                ToolCallback[] toolCallbacks = tools.getToolCallbacks();
+                ToolCallback[] toolCallbacks = chatService.getToolCallbacks();
 
                 emitter.send(SseEmitter.event().name("message").data(SseMessage.content("正在读取告警并拆解任务...\n")));
                 
@@ -393,164 +370,23 @@ public class ChatController {
      * 获取会话信息
      */
     @GetMapping("/chat/session/{sessionId}")
-    public ResponseEntity<ApiResponse<SessionInfoResponse>> getSessionInfo(@PathVariable String sessionId) {
+    public ResponseEntity<ApiResponse<SessionInfoResponse>> getSessionInfo(@PathVariable String sessionId,
+                                                                          HttpServletRequest request,
+                                                                          HttpServletResponse httpResponse) {
         try {
-            logger.info("收到获取会话信息请求 - SessionId: {}", sessionId);
-
-            SessionInfo session = sessions.get(sessionId);
-            if (session != null) {
-                SessionInfoResponse response = new SessionInfoResponse();
-                response.setSessionId(sessionId);
-                response.setMessagePairCount(session.getMessagePairCount());
-                response.setCreateTime(session.createTime);
-                return ResponseEntity.ok(ApiResponse.success(response));
-            } else {
+            String owner = identity.resolve(request, httpResponse);
+            var session = memory.sessionStatus(owner, sessionId);
+            if (session == null) {
                 return ResponseEntity.ok(ApiResponse.error("会话不存在"));
             }
-
-        } catch (Exception e) {
-            logger.error("获取会话信息失败", e);
-            return ResponseEntity.ok(ApiResponse.error(e.getMessage()));
-        }
-    }
-
-    // ==================== 辅助方法 ====================
-
-    private SessionInfo getOrCreateSession(String sessionId) {
-        if (sessionId == null || sessionId.isEmpty()) {
-            sessionId = UUID.randomUUID().toString();
-        }
-        // 先查本地缓存
-        SessionInfo existing = sessions.get(sessionId);
-        if (existing != null) {
-            return existing;
-        }
-        // 本地没有，查 Redis
-        String redisKey = REDIS_KEY_PREFIX + sessionId;
-        try {
-            String json = redisTemplate.opsForValue().get(redisKey);
-            if (json != null) {
-                SessionData data = objectMapper.readValue(json, SessionData.class);
-                SessionInfo loaded = new SessionInfo(sessionId, data.getSummary(), data.getMessageHistory());
-                sessions.put(sessionId, loaded);
-                logger.info("从 Redis 恢复会话 {}", sessionId);
-                return loaded;
-            }
-        } catch (Exception e) {
-            logger.warn("从 Redis 读取会话失败，新建会话: {}", e.getMessage());
-        }
-        // Redis 也没有，新建
-        final String finalSessionId = sessionId;
-        return sessions.computeIfAbsent(finalSessionId, SessionInfo::new);
-    }
-
-    // ==================== 内部类 ====================
-
-    private class SessionInfo {
-        private final String sessionId;
-        private final List<Map<String, String>> messageHistory;
-        private final long createTime;
-        private final ReentrantLock lock;
-        private String summary;
-
-        public SessionInfo(String sessionId) {
-            this.sessionId = sessionId;
-            this.messageHistory = new ArrayList<>();
-            this.createTime = System.currentTimeMillis();
-            this.lock = new ReentrantLock();
-            this.summary = null;
-        }
-
-        public SessionInfo(String sessionId, String summary, List<Map<String, String>> messageHistory) {
-            this.sessionId = sessionId;
-            this.summary = summary;
-            this.messageHistory = messageHistory != null ? new ArrayList<>(messageHistory) : new ArrayList<>();
-            this.createTime = System.currentTimeMillis();
-            this.lock = new ReentrantLock();
-        }
-
-        public void addMessage(String userQuestion, String aiAnswer) {
-            lock.lock();
-            try {
-                Map<String, String> userMsg = new HashMap<>();
-                userMsg.put("role", "user");
-                userMsg.put("content", userQuestion);
-                messageHistory.add(userMsg);
-
-                Map<String, String> assistantMsg = new HashMap<>();
-                assistantMsg.put("role", "assistant");
-                assistantMsg.put("content", aiAnswer);
-                messageHistory.add(assistantMsg);
-
-                // 超过 MAX_WINDOW_SIZE 轮触发压缩
-                if (messageHistory.size() / 2 > MAX_WINDOW_SIZE) {
-                    int compressMessages = COMPRESS_COUNT * 2;
-                    List<Map<String, String>> toCompress = new ArrayList<>(messageHistory.subList(0, compressMessages));
-                    String newSummary = chatService.generateSummary(toCompress, summary);
-                    if (newSummary != null) {
-                        summary = newSummary;
-                    } else {
-                        logger.warn("会话 {} 摘要失败，已降级截断最早 {} 轮", sessionId, COMPRESS_COUNT);
-                    }
-                    messageHistory.subList(0, compressMessages).clear();
-                    logger.info("会话 {} 压缩了 {} 轮，当前剩余 {} 轮", sessionId, COMPRESS_COUNT, messageHistory.size() / 2);
-                }
-
-                saveToRedis();
-
-                logger.debug("会话 {} 更新历史消息，当前消息对数: {}", sessionId, messageHistory.size() / 2);
-            } finally {
-                lock.unlock();
-            }
-        }
-
-        public List<Map<String, String>> getHistory() {
-            lock.lock();
-            try {
-                return new ArrayList<>(messageHistory);
-            } finally {
-                lock.unlock();
-            }
-        }
-
-        public String getSummary() {
-            lock.lock();
-            try {
-                return summary;
-            } finally {
-                lock.unlock();
-            }
-        }
-
-        public void clearHistory() {
-            lock.lock();
-            try {
-                messageHistory.clear();
-                summary = null;
-                logger.info("会话 {} 历史消息已清空", sessionId);
-            } finally {
-                lock.unlock();
-            }
-        }
-
-        public int getMessagePairCount() {
-            lock.lock();
-            try {
-                return messageHistory.size() / 2;
-            } finally {
-                lock.unlock();
-            }
-        }
-
-        private void saveToRedis() {
-            try {
-                SessionData data = new SessionData(summary, new ArrayList<>(messageHistory));
-                String json = objectMapper.writeValueAsString(data);
-                redisTemplate.opsForValue().set(
-                        REDIS_KEY_PREFIX + sessionId, json, SESSION_TTL_HOURS, TimeUnit.HOURS);
-            } catch (Exception e) {
-                logger.warn("写入 Redis 失败，会话 {} 仅保存在内存: {}", sessionId, e.getMessage());
-            }
+            SessionInfoResponse response = new SessionInfoResponse();
+            response.setSessionId(sessionId);
+            response.setMessagePairCount(session.messagePairCount());
+            response.setCreateTime(session.createdAt());
+            return ResponseEntity.ok(ApiResponse.success(response));
+        } catch (RuntimeException exception) {
+            logger.warn("获取会话信息失败：{}", exception.getClass().getSimpleName());
+            return ResponseEntity.ok(ApiResponse.error("暂时无法读取会话"));
         }
     }
 
@@ -675,19 +511,5 @@ public class ChatController {
             return response;
         }
 
-    }
-
-    @Getter
-    @Setter
-    public static class SessionData {
-        private String summary;
-        private List<Map<String, String>> messageHistory;
-
-        public SessionData() {}
-
-        public SessionData(String summary, List<Map<String, String>> messageHistory) {
-            this.summary = summary;
-            this.messageHistory = messageHistory;
-        }
     }
 }
