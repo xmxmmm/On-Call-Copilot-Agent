@@ -1,0 +1,41 @@
+server:
+  port: ${PORT:9900}
+
+spring:
+  ai:
+    dashscope:
+      api-key: ${DASHSCOPE_API_KEY:}
+  data:
+    # Redis 6.2+。启用持久化，并使用 noeviction，以保留归档任务和删除版本。
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
+      timeout: 1500ms
+      connect-timeout: 1500ms
+
+dashscope:
+  api:
+    key: ${DASHSCOPE_API_KEY:}
+  embedding:
+    model: ${DASHSCOPE_EMBEDDING_MODEL:text-embedding-v3}
+
+milvus:
+  host: ${MILVUS_HOST:localhost}
+  port: ${MILVUS_PORT:19530}
+  username: ${MILVUS_USERNAME:}
+  password: ${MILVUS_PASSWORD:}
+
+file:
+  upload:
+    path: ${UPLOAD_DIR:./uploads}
+    allowed-extensions: txt,md,pdf,doc,docx
+
+prometheus:
+  base-url: ${PROMETHEUS_BASE_URL:http://localhost:9090}
+
+memory:
+  # 可显式指定随机密钥，留空时从 Redis 加载或初始化共享签名密钥。
+  cookie-secret: ${MEMORY_COOKIE_SECRET:}
+  archive-idle-ms: ${MEMORY_ARCHIVE_IDLE_MS:60000}
+  archive-poll-ms: ${MEMORY_ARCHIVE_POLL_MS:5000}
