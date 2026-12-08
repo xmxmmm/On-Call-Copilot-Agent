@@ -19,7 +19,7 @@
 - ✅ **Skills 技能机制**: 动态加载 SOP 排查流程，灵活调整策略
 - ✅ **多格式文档解析**: 支持 PDF、Word、TXT、Markdown 自动向量化入库
 - ✅ **Agent 工具集**: 文档检索、Prometheus 告警、CLS 日志、日期时间
-- ✅ **会话管理**: 滑动窗口上下文 + Redis 持久化 + 自动压缩
+- ✅ **会话管理**: 滑动窗口上下文 + Redis 持久化 + 自动压缩+milvus长期记忆
 - ✅ **Web 界面**: 内置前端测试页面 + RESTful API
 
 
